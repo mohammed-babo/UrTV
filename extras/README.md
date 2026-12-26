@@ -17,3 +17,5 @@ In the main folder (they expect the repository in `C:/UrTV`):
 
 To build an app: `KS_PASS=<your password> bash extras/keeper/build.sh` (or `watch`), with Android's build-tools in `C:/UrTV-sdk`.
 Signing keys and built APKs are not in the repository. An app built with another key cannot update an installed copy.
+
+An organized list of all the changes, in Arabic: [MY-CHANGES.md](../MY-CHANGES.md).
