@@ -6,7 +6,9 @@
 
 <p align="center">An Arabic home screen and a Saudi screensaver for Android TV / Google TV, and a safe speed-up.<br>Your AI agent sets it all up.</p>
 
-<p align="center" dir="rtl"><b>هذي نسخة معدّلة (fork): <a href="MY-CHANGES.md">شوف كل التعديلات مرتبة</a></b></p>
+<p align="center" dir="rtl"><b>هذي نسخة معدّلة (fork) من <a href="https://github.com/tshi-dev/UrTV">tshi-dev/UrTV</a>.</b> أضفت لصندوق Xiaomi TV Box حارس يرجّع أزرار الريموت وAirPlay بعد إعادة التشغيل ويدير التشغيل والإطفاء، وتطبيق مشاهدة يفتح رابط محفوظ بملء الشاشة، وسكربتات كمبيوتر. تطبيقات UrTV الأصلية ما تغيّرت. <a href="MY-CHANGES.md">شوف كل التعديلات مرتبة</a></p>
+
+<p align="center"><b>Fork of <a href="https://github.com/tshi-dev/UrTV">tshi-dev/UrTV</a>.</b> My additions, all under <code>extras/</code> plus two helper scripts: a keeper app that restores the remote buttons and AirPlay after a reboot and manages power, a watch app that opens one saved link full screen with D-pad navigation, and PC scripts to change the link. The original UrTV apps are unchanged. <a href="MY-CHANGES.md">All changes</a></p>
 
 <p align="center"><img src=".github/screens/before-after-home.jpg" alt="Before: Google TV home. After: the تلفزيونك home screen" width="100%"></p>
 <p align="center"><img src=".github/screens/before-after-screensaver.jpg" alt="Before: the Google screensaver. After: شاشة تلفزيونك" width="100%"></p>
