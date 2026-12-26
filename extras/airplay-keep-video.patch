@@ -1,0 +1,269 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 2f56e62..5799fc5 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -11,7 +11,7 @@ val localProps = Properties().apply {
+     rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
+ }
+ 
+-val allAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
++val allAbis = listOf("armeabi-v7a")   // this TV only (Xiaomi MiTV-AFKR0)
+ 
+ android {
+     namespace = "io.github.jqssun.airplay"
+@@ -36,19 +36,10 @@ android {
+         versionCode = 36
+         versionName = "0.0.36"
+ 
+-        externalNativeBuild {
+-            cmake {
+-                arguments += "-DANDROID_STL=c++_shared"
+-                arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+-            }
+-        }
+     }
+ 
+-    externalNativeBuild {
+-        cmake {
+-            path = file("src/main/cpp/CMakeLists.txt")
+-        }
+-    }
++    // native code is not rebuilt here (FFmpeg/OpenSSL need a Linux shell): src/main/jniLibs holds the
++    // armeabi-v7a libraries from the official v0.0.36 release, the same commit as this source
+ 
+     buildTypes {
+         debug {
+diff --git a/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AirPlayVideoPlayer.kt b/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AirPlayVideoPlayer.kt
+index 54f83bf..33a46fc 100644
+--- a/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AirPlayVideoPlayer.kt
++++ b/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AirPlayVideoPlayer.kt
+@@ -53,6 +53,7 @@ class AirPlayVideoPlayer(private val context: Context) {
+             onEnded?.invoke()
+         }
+         override fun onPlaybackStateChanged(state: Int) {
++            if (state == Player.STATE_READY) isEstablished = true
+             if (state == Player.STATE_ENDED) onEnded?.invoke()
+         }
+         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+@@ -149,7 +150,21 @@ class AirPlayVideoPlayer(private val context: Context) {
+ 
+     fun stop() = mainHandler.post { _stopInternal(reportStopped = true) }
+ 
++    // true once the video has started (a stop then may be another app taking over); read from native threads,
++    // so it is a plain flag kept on the main thread: ExoPlayer itself may only be touched there
++    @Volatile var isEstablished = false; private set
++
++    // kept after the sender let go: the playlists it served may be gone, so stay on the quality already loaded
++    fun lockQuality() = mainHandler.post {
++        val p = player ?: return@post
++        val bitrate = p.videoFormat?.bitrate ?: return@post
++        if (bitrate <= 0) return@post
++        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
++            .setMinVideoBitrate(bitrate).setMaxVideoBitrate(bitrate).build()
++    }
++
+     private fun _stopInternal(reportStopped: Boolean) {
++        isEstablished = false
+         mainHandler.removeCallbacks(_reportTick)
+         player?.let {
+             it.removeListener(_listener)
+diff --git a/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AudioRenderer.kt b/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AudioRenderer.kt
+index 99e78e6..3a38bc5 100644
+--- a/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AudioRenderer.kt
++++ b/app/src/main/kotlin/io/github/jqssun/airplay/renderer/AudioRenderer.kt
+@@ -11,13 +11,16 @@ class AudioRenderer {
+     @Volatile var codecLabel = ""; private set
+     @Volatile var clientGain = 1f; private set
+ 
++    // silences another app's sound while a kept AirPlay video plays (see AirPlayService._keepVideo)
++    @Volatile var muted = false; private set
++
+     private var serverHandle = 0L
+ 
+     @Synchronized
+     fun attachEngine(server: Long) {
+         serverHandle = server
+         pushConfig()
+-        NativeBridge.nativeServerAudioSetClientGain(serverHandle, clientGain)
++        NativeBridge.nativeServerAudioSetClientGain(serverHandle, if (muted) 0f else clientGain)
+     }
+ 
+     @Synchronized
+@@ -44,7 +47,13 @@ class AudioRenderer {
+     @Synchronized
+     fun setClientGain(gain: Float) {
+         clientGain = gain
+-        if (serverHandle != 0L) NativeBridge.nativeServerAudioSetClientGain(serverHandle, gain)
++        if (serverHandle != 0L) NativeBridge.nativeServerAudioSetClientGain(serverHandle, if (muted) 0f else gain)
++    }
++
++    @Synchronized
++    fun setMuted(mute: Boolean) {
++        muted = mute
++        if (serverHandle != 0L) NativeBridge.nativeServerAudioSetClientGain(serverHandle, if (mute) 0f else clientGain)
+     }
+ 
+     @Synchronized
+diff --git a/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt b/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
+index 974c5c2..f1c3224 100644
+--- a/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
++++ b/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
+@@ -613,7 +613,75 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+         _videoLocation.value?.let { videoDownloader.start(it) }
+     }
+ 
++    // ---- keeping a video when another app on the phone takes over ----
++    // iOS sends /stop for the playing video as soon as another app (TikTok, X...) plays anything, then
++    // sends that app's sound (TikTok) or its own video (X). A TV like LG keeps the video; so do we: on /stop
++    // the video goes on for KEEP_WINDOW_MS. If another app's sound or video arrives in the window, the video
++    // stays and the phone is let go (_dropSenders), so that app plays on the phone as usual. If nothing
++    // arrives it was a real stop, and the video ends then. Another YouTube video or screen mirroring
++    // replaces the kept video; Back on the remote stops it at once.
++    private var _keptVideo = false
++    private var _takenOver = false
++    private val _keepTimeout = Runnable {
++        if (_keptVideo && !_takenOver) _endVideoPlayback("AirPlay Video stopped (no takeover)")
++    }
++
++    private fun _keepVideo(): Boolean {
++        if (!_videoPlaybackActive.value) return false
++        _keptVideo = true
++        _takenOver = false
++        airPlayVideoPlayer.lockQuality()
++        _mainHandler.removeCallbacks(_keepTimeout)
++        _mainHandler.postDelayed(_keepTimeout, KEEP_WINDOW_MS)
++        log("AirPlay Video kept after the sender's stop")
++        return true
++    }
++
++    private fun _hostOf(url: String?): String =
++        try { android.net.Uri.parse(url ?: "").host ?: "" } catch (_: Exception) { "" }
++
++    // another app took over: mute it at once, then drop the phone's connection (a fresh server on the same
++    // port) so iOS gives that app's sound and video back to the phone. The kept video plays on: its quality is
++    // locked, so it needs nothing more from the phone or from this server.
++    private fun _takeOver(what: String) {
++        _mainHandler.removeCallbacks(_keepTimeout)
++        audioRenderer.setMuted(true)
++        _takenOver = true
++        log("Another app took over the sender ($what): keeping the video, giving that app back to the phone")
++        _mainHandler.post { _dropSenders() }
++    }
++
++    private fun _dropSenders() {
++        if (nativeHandle == 0L || _serverState.value != ServerState.RUNNING) return
++        audioRenderer.detachEngine()
++        NativeBridge.nativeStop(nativeHandle)
++        NativeBridge.nativeDestroy(nativeHandle)
++        nativeHandle = 0L
++        dacpController?.reset()
++        usbAdvertiser?.stop()
++        usbAdvertiser = null
++        nsdManager?.release()
++        nsdManager = null
++        wakeLock?.release()
++        wakeLock = null
++        _audioOnly.value = false
++        _mirroringActive.value = false
++        _connectionCount.value = 0
++        _serverState.value = ServerState.STOPPED
++        _startServer(ensureServiceStarted = false)
++        audioRenderer.setMuted(false)   // the new server has no other app's sound left to silence
++        log("Phone let go; the kept video plays on")
++    }
++
++    private fun _clearKept() {
++        _mainHandler.removeCallbacks(_keepTimeout)
++        if (_takenOver) audioRenderer.setMuted(false)
++        _keptVideo = false
++        _takenOver = false
++    }
++
+     private fun _endVideoPlayback(message: String) {
++        _clearKept()
+         if (!_videoPlaybackActive.value) return
+         // lingering polls after a stop must not bounce the UI back to a pending session
+         _videoPollSuppressed = true
+@@ -652,6 +720,13 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+     }
+ 
+     override fun onVideoPlay(location: String, startPositionSeconds: Float) {
++        // a kept video gives way only to a video of the same kind (another YouTube video: same host);
++        // another app's video (X sends https://video.twimg.com/...) is that app taking over: ignored
++        if (_keptVideo && _hostOf(location) != _hostOf(_videoLocation.value)) {
++            _takeOver("its video")
++            return
++        }
++        _clearKept()
+         _videoLocation.value = location
+         _videoPlaySeq.value++
+         _videoPollSuppressed = false
+@@ -674,9 +749,16 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+         airPlayVideoPlayer.setRate(rate)
+     }
+ 
+-    override fun onVideoStop() = _endVideoPlayback("AirPlay Video stopped")
++    override fun onVideoStop() {
++        if (_keptVideo) return
++        if (!_keepVideo()) _endVideoPlayback("AirPlay Video stopped")
++    }
+ 
+     override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {
++        if (_keptVideo && !usingScreen) {   // another app's sound while the kept video plays
++            _takeOver("its sound")
++            return
++        }
+         clearPin()
+         audioRenderer.start()
+         audioRenderer.setFormat(ct, spf)
+@@ -803,8 +885,8 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+     override fun onConnectionDestroy() {
+         _connectionCount.value = (_connectionCount.value - 1).coerceAtLeast(0)
+         if (_connectionCount.value == 0) {
+-            // clients may drop without POST /stop; must run before the poll-state reset
+-            _endVideoPlayback("AirPlay Video stopped (disconnect)")
++            // clients may drop without POST /stop; must run before the poll-state reset (a kept video stays)
++            if (!_keptVideo) _endVideoPlayback("AirPlay Video stopped (disconnect)")
+             // last client gone: release audio output devices to save power
+             audioRenderer.stop()
+             _audioOnly.value = false
+@@ -843,6 +925,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+     }
+ 
+     override fun onMetadata(data: ByteArray) {
++        if (_takenOver) return   // the muted app's track info must not cover the kept video
+         val map = DmapParser.parse(data)
+         val info = TrackInfo.fromDmap(map, _trackInfo.value.coverArt)
+         _trackInfo.value = info
+@@ -853,6 +936,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+     }
+ 
+     override fun onCoverArt(data: ByteArray) {
++        if (_takenOver) return
+         val bmp = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return
+         _coverArtBytes = data
+         _trackInfo.value = _trackInfo.value.copy(coverArt = bmp)
+@@ -876,6 +960,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+     }
+ 
+     override fun onAudioTeardown() {
++        if (_takenOver) return
+         _setPlaying(false)
+     }
+ 
+@@ -885,6 +970,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+     }
+ 
+     override fun onMirrorRunning(running: Boolean) {
++        if (running && _keptVideo) _endVideoPlayback("AirPlay Video stopped (screen mirroring)")
+         if (running) videoRenderer.startSession() else {
+             videoRenderer.stopSession()
+             _mirroringActive.value = false
+@@ -1181,6 +1267,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+         private const val CLIENT_VOL_EPS = 0.033f
+         private const val CLIENT_VOL_MAX_STEPS = 32
+         private const val CLIENT_VOL_TIMEOUT_MS = 800L
++        private const val KEEP_WINDOW_MS = 12_000L   // iOS starts the other app's sound ~8 s after its /stop
+         private const val CHANNEL_ID = "airplay_service"
+         private const val NOTIFICATION_ID = 1
+         const val ACTION_PLAY_PAUSE = "io.github.jqssun.airplay.PLAY_PAUSE"
